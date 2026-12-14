@@ -17,6 +17,7 @@ from app.services.telegram_service import (
     parse_telegram_link,
     resolve_entity_safe,
     list_user_dialogs,
+    resolve_group_share_links,
     pre_analyze_topics_service,
     osint_stats_channel,
     osint_search_keywords,
@@ -56,6 +57,7 @@ async def get_active_telegram_session(user_id: int, db: AsyncSession) -> Optiona
 
 @router.get("/my-chats")
 async def get_my_chats(
+    only_groups: bool = Query(False, description="Filtrar solo grupos, supergrupos, foros y canales"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -67,10 +69,46 @@ async def get_my_chats(
     client = get_user_telegram_client(tg.encrypted_session_string)
     await client.connect()
     try:
-        chats = await list_user_dialogs(client)
+        chats = await list_user_dialogs(client, user_id=user.id)
+        if only_groups:
+            chats = [c for c in chats if c.get("is_group_or_channel")]
         return chats
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Error obteniendo chats: {e}")
+    finally:
+        await client.disconnect()
+
+
+class ShareLinksRequestSchema(BaseModel):
+    chat_ids: List[str]
+
+
+@router.post("/share-links")
+async def get_group_share_links(
+    payload: ShareLinksRequestSchema,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Obtiene o genera enlaces reales compartibles (públicos o t.me/+...) para los grupos o canales elegidos."""
+    clean_ids = [str(cid).strip() for cid in (payload.chat_ids or []) if str(cid).strip()]
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="Selecciona al menos un grupo o canal para compartir.")
+
+    tg = await get_active_telegram_session(user.id, db)
+    if not tg or not tg.encrypted_session_string:
+        raise HTTPException(status_code=400, detail="Conecta tu cuenta de Telegram para compartir grupos.")
+
+    client = get_user_telegram_client(tg.encrypted_session_string)
+    await client.connect()
+    try:
+        results = await resolve_group_share_links(client, clean_ids[:50], user_id=user.id)
+        return {
+            "results": results,
+            "shareable_count": sum(1 for r in results if r.get("shareable") and r.get("invite_link")),
+            "locked_count": sum(1 for r in results if not r.get("shareable"))
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Error generando enlaces para compartir: {e}")
     finally:
         await client.disconnect()
 

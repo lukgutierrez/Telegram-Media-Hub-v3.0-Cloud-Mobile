@@ -63,8 +63,12 @@ async def execute_download_job(job_id: int):
 
         user_id = job.user_id
         
-        # 1. Obtener sesion de Telegram (priorizando la cuenta activa)
-        stmt_tg = select(TelegramSession).where(TelegramSession.user_id == user_id).order_by(TelegramSession.is_active.desc(), TelegramSession.id.desc())
+        # 1. Obtener sesion de Telegram (priorizando la cuenta activa conectada)
+        stmt_tg = select(TelegramSession).where(
+            TelegramSession.user_id == user_id,
+            TelegramSession.status == "CONNECTED",
+            TelegramSession.encrypted_session_string.isnot(None)
+        ).order_by(TelegramSession.is_active.desc(), TelegramSession.id.desc())
         res_tg = await db.execute(stmt_tg)
         tg_sess = res_tg.scalars().first()
         

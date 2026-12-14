@@ -4,7 +4,7 @@ import math
 import asyncio
 from datetime import datetime
 from collections import Counter
-from typing import Optional, Dict, Any, Tuple, List
+from typing import Optional, Dict, Any, Tuple, List, Set
 from telethon import TelegramClient, utils
 from telethon.sessions import StringSession
 from telethon.tl.types import (
@@ -12,13 +12,15 @@ from telethon.tl.types import (
     MessageMediaPhoto, MessageMediaDocument,
     DocumentAttributeVideo, DocumentAttributeAudio
 )
-from telethon.tl.functions.messages import GetForumTopicsRequest
+from telethon.tl.functions.messages import GetForumTopicsRequest, ExportChatInviteRequest, GetFullChatRequest
+from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.upload import GetFileRequest
 from telethon.errors import (
     SessionPasswordNeededError,
     PhoneCodeInvalidError,
     PhoneCodeExpiredError,
-    FloodWaitError
+    FloodWaitError,
+    ChatAdminRequiredError
 )
 from app.core.config import settings
 from app.core.crypto import encrypt_secret, decrypt_secret
@@ -28,6 +30,27 @@ PHOTO_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic', '
 AUDIO_EXTENSIONS = {'.mp3', '.ogg', '.wav', '.flac', '.m4a', '.aac', '.opus', '.wma', '.alac', '.aiff'}
 
 _pending_login_clients: Dict[str, TelegramClient] = {}
+_pending_2fa_phones: Set[str] = set()
+_invite_link_cache: Dict[Tuple[int, str], Dict[str, Any]] = {}
+_INVITE_URL_RE = re.compile(r"https?://(?:t\.me|telegram\.me)/(?:\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+)")
+
+
+def extract_invite_link_from_text(text: str) -> Optional[str]:
+    """Extrae el primer enlace de invitación t.me/+... presente en un texto."""
+    if not text:
+        return None
+    m = _INVITE_URL_RE.search(text)
+    return m.group(0) if m else None
+
+
+def normalize_telegram_phone(phone: str) -> str:
+    """Normaliza un número de teléfono removiendo espacios, guiones, paréntesis y puntos."""
+    cleaned = re.sub(r"[\s\-\(\)\.]+", "", (phone or "").strip())
+    if cleaned.startswith("00"):
+        cleaned = "+" + cleaned[2:]
+    if cleaned and not cleaned.startswith("+") and cleaned.isdigit() and len(cleaned) >= 8:
+        cleaned = "+" + cleaned
+    return cleaned
 
 class ParsedTelegramLink:
     def __init__(self, link_type: str, channel_ref: str, msg_id: Optional[int] = None, topic_id: Optional[int] = None):
@@ -171,15 +194,32 @@ def parse_multiple_telegram_links(text: str) -> List[ParsedTelegramLink]:
 
 
 async def send_telegram_login_code(phone: str) -> Tuple[bool, str, Optional[str]]:
+    phone = normalize_telegram_phone(phone)
+    old_client = _pending_login_clients.pop(phone, None)
+    _pending_2fa_phones.discard(phone)
+    if old_client:
+        try:
+            await old_client.disconnect()
+        except Exception:
+            pass
+
+    client = TelegramClient(StringSession(), settings.TELEGRAM_API_ID, settings.TELEGRAM_API_HASH)
     try:
-        client = TelegramClient(StringSession(), settings.TELEGRAM_API_ID, settings.TELEGRAM_API_HASH)
         await client.connect()
         sent_code = await client.send_code_request(phone)
         _pending_login_clients[phone] = client
         return True, "Código enviado exitosamente.", sent_code.phone_code_hash
     except FloodWaitError as e:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
         return False, f"Telegram requiere esperar {e.seconds} segundos por seguridad.", None
     except Exception as e:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
         return False, str(e), None
 
 
@@ -189,32 +229,49 @@ async def complete_telegram_login(
     phone_code_hash: str,
     two_factor_password: Optional[str] = None
 ) -> Tuple[bool, str, Optional[str], Optional[Dict[str, Any]]]:
+    phone = normalize_telegram_phone(phone)
+    code = (code or "").strip().replace(" ", "")
     client = _pending_login_clients.get(phone)
     if not client:
         client = TelegramClient(StringSession(), settings.TELEGRAM_API_ID, settings.TELEGRAM_API_HASH)
         await client.connect()
 
     try:
-        try:
-            user = await client.sign_in(phone, code, phone_code_hash=phone_code_hash)
-        except SessionPasswordNeededError:
-            if not two_factor_password:
-                return False, "2FA_REQUIRED", None, None
+        if two_factor_password and phone in _pending_2fa_phones and phone in _pending_login_clients:
             user = await client.sign_in(password=two_factor_password)
+        else:
+            try:
+                user = await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
+            except SessionPasswordNeededError:
+                _pending_2fa_phones.add(phone)
+                _pending_login_clients[phone] = client
+                if not two_factor_password:
+                    return False, "2FA_REQUIRED", None, None
+                user = await client.sign_in(password=two_factor_password)
 
         session_str = client.session.save()
         encrypted_session = encrypt_secret(session_str)
-        
+
+        raw_user_phone = getattr(user, "phone", None)
+        if raw_user_phone:
+            user_phone_fmt = f"+{raw_user_phone}" if not str(raw_user_phone).startswith("+") else str(raw_user_phone)
+        else:
+            user_phone_fmt = phone
+
         user_info = {
             "telegram_id": user.id,
             "first_name": user.first_name,
             "username": user.username,
-            "phone": user.phone
+            "phone": user_phone_fmt
         }
-        
-        if phone in _pending_login_clients:
-            del _pending_login_clients[phone]
-            
+
+        _pending_login_clients.pop(phone, None)
+        _pending_2fa_phones.discard(phone)
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
         return True, "Login exitoso", encrypted_session, user_info
 
     except (PhoneCodeInvalidError, PhoneCodeExpiredError):
@@ -275,14 +332,15 @@ async def resolve_entity_safe(client: TelegramClient, target: str):
     return None
 
 
-async def list_user_dialogs(client: TelegramClient) -> List[Dict[str, Any]]:
+async def list_user_dialogs(client: TelegramClient, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
     chats = []
     async for dialog in client.iter_dialogs():
         entity = dialog.entity
         title = dialog.name or "Sin nombre"
         chat_id = entity.id
-        
-        if isinstance(entity, (Channel, Chat)):
+
+        is_group_or_channel = isinstance(entity, (Channel, Chat))
+        if is_group_or_channel:
             chat_id_fmt = f"-100{chat_id}" if chat_id > 0 else str(chat_id)
         else:
             chat_id_fmt = str(chat_id)
@@ -298,17 +356,26 @@ async def list_user_dialogs(client: TelegramClient) -> List[Dict[str, Any]]:
         elif isinstance(entity, Chat):
             tipo = "Grupo Básico"
 
-        username = f"@{entity.username}" if getattr(entity, "username", None) else "Privado"
+        raw_username = getattr(entity, "username", None)
+        is_public = bool(raw_username)
+        username = f"@{raw_username}" if raw_username else "Privado"
         miembros_cnt = getattr(entity, "participants_count", None)
 
-        # Generar o extraer enlace de invitación o enlace público
-        share_link = ""
-        if getattr(entity, "username", None):
-            share_link = f"https://t.me/{entity.username}"
-        elif isinstance(entity, Channel):
-            share_link = f"https://t.me/c/{chat_id}/1"
-        elif isinstance(entity, Chat):
-            share_link = f"https://t.me/c/{chat_id}/1"
+        admin_rights = getattr(entity, "admin_rights", None)
+        can_export_invite = bool(
+            is_public
+            or getattr(entity, "creator", False)
+            or (admin_rights and getattr(admin_rights, "invite_users", False))
+        )
+
+        cached = _invite_link_cache.get((user_id or 0, chat_id_fmt)) if not is_public else None
+        invite_link = (
+            f"https://t.me/{raw_username}"
+            if is_public
+            else (cached.get("invite_link") if cached and cached.get("shareable") else None)
+        )
+        internal_link = f"https://t.me/c/{chat_id}/1" if is_group_or_channel else ""
+        share_link = invite_link or internal_link
 
         chats.append({
             "title": title,
@@ -316,10 +383,216 @@ async def list_user_dialogs(client: TelegramClient) -> List[Dict[str, Any]]:
             "type": tipo,
             "username": username,
             "link": share_link,
+            "invite_link": invite_link,
+            "internal_link": internal_link,
+            "is_group_or_channel": is_group_or_channel,
+            "is_public": is_public,
+            "can_export_invite": can_export_invite,
             "members": miembros_cnt if miembros_cnt is not None else "N/A",
             "is_forum": bool(isinstance(entity, Channel) and getattr(entity, "forum", False))
         })
     return chats
+
+
+async def resolve_group_share_links(
+    client: TelegramClient,
+    chat_ids: List[str],
+    user_id: int = 0
+) -> List[Dict[str, Any]]:
+    """Resuelve y cachea enlaces reales compartibles (públicos o t.me/+...) para los chats solicitados."""
+    dialog_map: Dict[str, Any] = {}
+    try:
+        dialogs = await client.get_dialogs()
+        for d in dialogs:
+            ent = d.entity
+            raw_id = getattr(ent, "id", None)
+            if raw_id is None:
+                continue
+            if isinstance(ent, (Channel, Chat)) and raw_id > 0:
+                fmt = f"-100{raw_id}"
+            else:
+                fmt = str(raw_id)
+            dialog_map[fmt] = ent
+            dialog_map[str(raw_id)] = ent
+            dialog_map[f"-{raw_id}"] = ent
+    except Exception:
+        pass
+
+    sem = asyncio.Semaphore(4)
+
+    async def _resolve_one(raw_cid: str) -> Dict[str, Any]:
+        cid_str = str(raw_cid).strip()
+        async with sem:
+            entity = dialog_map.get(cid_str)
+            if not entity:
+                entity = await resolve_entity_safe(client, cid_str)
+
+            if not entity:
+                return {
+                    "chat_id": cid_str,
+                    "formatted_id": cid_str,
+                    "title": cid_str,
+                    "shareable": False,
+                    "invite_link": None,
+                    "link_type": "NOT_FOUND",
+                    "error": "No se encontró el grupo o canal."
+                }
+
+            fmt_id = (
+                f"-100{entity.id}"
+                if isinstance(entity, (Channel, Chat)) and entity.id > 0
+                else str(entity.id)
+            )
+            title = getattr(entity, "title", None) or getattr(entity, "first_name", None) or fmt_id
+            raw_username = getattr(entity, "username", None)
+
+            if raw_username:
+                return {
+                    "chat_id": cid_str,
+                    "formatted_id": fmt_id,
+                    "title": title,
+                    "shareable": True,
+                    "invite_link": f"https://t.me/{raw_username}",
+                    "link_type": "PUBLIC",
+                    "error": None
+                }
+
+            cache_key = (user_id or 0, fmt_id)
+            cached = _invite_link_cache.get(cache_key)
+            if cached and cached.get("shareable") and cached.get("invite_link"):
+                res_copy = dict(cached)
+                res_copy["chat_id"] = cid_str
+                res_copy["title"] = title
+                return res_copy
+
+            if not isinstance(entity, (Channel, Chat)):
+                return {
+                    "chat_id": cid_str,
+                    "formatted_id": fmt_id,
+                    "title": title,
+                    "shareable": False,
+                    "invite_link": None,
+                    "link_type": "USER_CHAT",
+                    "error": "Es un chat individual, no un grupo o canal."
+                }
+
+            bio_link: Optional[str] = None
+            pinned_msg_id: Optional[int] = None
+            internal_link = f"https://t.me/c/{entity.id}/1"
+
+            try:
+                # 1. Consultar full_chat para ver exported_invite, bio o mensaje fijado
+                full_chat = None
+                try:
+                    if isinstance(entity, Channel):
+                        full = await client(GetFullChannelRequest(channel=entity))
+                    else:
+                        full = await client(GetFullChatRequest(chat_id=entity.id))
+                    full_chat = getattr(full, "full_chat", None)
+                except FloodWaitError:
+                    raise
+                except Exception:
+                    full_chat = None
+
+                if full_chat:
+                    exp = getattr(full_chat, "exported_invite", None)
+                    exp_link = getattr(exp, "link", None) if exp else None
+                    if exp_link and "..." not in exp_link:
+                        result = {
+                            "chat_id": cid_str,
+                            "formatted_id": fmt_id,
+                            "title": title,
+                            "shareable": True,
+                            "invite_link": exp_link,
+                            "link_type": "INVITE",
+                            "error": None
+                        }
+                        _invite_link_cache[cache_key] = dict(result)
+                        return result
+
+                    bio_link = extract_invite_link_from_text(getattr(full_chat, "about", "") or "")
+                    pinned_msg_id = getattr(full_chat, "pinned_msg_id", None)
+
+                # 2. Intentar exportar enlace de invitación si tiene permisos
+                try:
+                    exported = await client(ExportChatInviteRequest(peer=entity, legacy_revoke_permanent=False))
+                    exp_link = getattr(exported, "link", None)
+                    if exp_link:
+                        result = {
+                            "chat_id": cid_str,
+                            "formatted_id": fmt_id,
+                            "title": title,
+                            "shareable": True,
+                            "invite_link": exp_link,
+                            "link_type": "INVITE",
+                            "error": None
+                        }
+                        _invite_link_cache[cache_key] = dict(result)
+                        return result
+                except FloodWaitError:
+                    raise
+                except (ChatAdminRequiredError, Exception):
+                    pass
+
+                # 3. Fallback: link de invitación en descripción o mensaje fijado
+                if bio_link:
+                    result = {
+                        "chat_id": cid_str,
+                        "formatted_id": fmt_id,
+                        "title": title,
+                        "shareable": True,
+                        "invite_link": bio_link,
+                        "link_type": "BIO_INVITE",
+                        "error": None
+                    }
+                    _invite_link_cache[cache_key] = dict(result)
+                    return result
+
+                if pinned_msg_id:
+                    try:
+                        pmsg = await client.get_messages(entity, ids=pinned_msg_id)
+                        pin_link = extract_invite_link_from_text(getattr(pmsg, "text", "") or "")
+                        if pin_link:
+                            result = {
+                                "chat_id": cid_str,
+                                "formatted_id": fmt_id,
+                                "title": title,
+                                "shareable": True,
+                                "invite_link": pin_link,
+                                "link_type": "PINNED_INVITE",
+                                "error": None
+                            }
+                            _invite_link_cache[cache_key] = dict(result)
+                            return result
+                    except FloodWaitError:
+                        raise
+                    except Exception:
+                        pass
+
+                return {
+                    "chat_id": cid_str,
+                    "formatted_id": fmt_id,
+                    "title": title,
+                    "shareable": False,
+                    "invite_link": None,
+                    "internal_link": internal_link,
+                    "link_type": "PRIVATE_LOCKED",
+                    "error": "Grupo privado: solo sus administradores pueden generar link de invitación."
+                }
+            except FloodWaitError as e:
+                return {
+                    "chat_id": cid_str,
+                    "formatted_id": fmt_id,
+                    "title": title,
+                    "shareable": False,
+                    "invite_link": None,
+                    "internal_link": internal_link,
+                    "link_type": "FLOOD_WAIT",
+                    "error": f"Telegram pide esperar {e.seconds}s por límite de solicitudes."
+                }
+
+    tasks = [_resolve_one(cid) for cid in chat_ids]
+    return list(await asyncio.gather(*tasks))
 
 
 async def fast_download_media(client: TelegramClient, message, out_path: str, progress_callback=None, workers: int = 3):

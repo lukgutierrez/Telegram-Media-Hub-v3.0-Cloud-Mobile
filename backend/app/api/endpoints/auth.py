@@ -91,16 +91,35 @@ async def login(form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSessi
 async def quick_access(db: AsyncSession = Depends(get_db)):
     """Permite acceso directo en 1 clic para el propietario sin recordar claves ni correos."""
     # Buscar primero el usuario que tenga sesión de Telegram conectada
-    stmt_tg = select(TelegramSession).where(TelegramSession.status == "CONNECTED").order_by(TelegramSession.id.desc())
+    stmt_tg = select(TelegramSession).where(
+        TelegramSession.status == "CONNECTED",
+        TelegramSession.encrypted_session_string.isnot(None)
+    ).order_by(
+        TelegramSession.is_active.desc(),
+        TelegramSession.updated_at.desc(),
+        TelegramSession.id.desc()
+    )
     res_tg = await db.execute(stmt_tg)
     active_tg = res_tg.scalars().first()
-    
+
     user = None
     if active_tg:
         stmt_u = select(User).where(User.id == active_tg.user_id)
         res_u = await db.execute(stmt_u)
         user = res_u.scalars().first()
-        
+
+    if not user:
+        stmt_recent_tg = select(TelegramSession).order_by(
+            TelegramSession.updated_at.desc(),
+            TelegramSession.id.desc()
+        )
+        res_recent_tg = await db.execute(stmt_recent_tg)
+        recent_tg = res_recent_tg.scalars().first()
+        if recent_tg:
+            stmt_u = select(User).where(User.id == recent_tg.user_id)
+            res_u = await db.execute(stmt_u)
+            user = res_u.scalars().first()
+
     if not user:
         stmt_all = select(User).order_by(User.id.asc())
         res_all = await db.execute(stmt_all)
@@ -121,7 +140,11 @@ async def quick_access(db: AsyncSession = Depends(get_db)):
 
 @router.get("/me", response_model=UserResponseSchema)
 async def get_me(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    stmt_tg = select(TelegramSession).where(TelegramSession.user_id == user.id).order_by(TelegramSession.is_active.desc(), TelegramSession.id.desc())
+    stmt_tg = select(TelegramSession).where(
+        TelegramSession.user_id == user.id,
+        TelegramSession.status == "CONNECTED",
+        TelegramSession.encrypted_session_string.isnot(None)
+    ).order_by(TelegramSession.is_active.desc(), TelegramSession.id.desc())
     res_tg = await db.execute(stmt_tg)
     tg = res_tg.scalars().first()
     

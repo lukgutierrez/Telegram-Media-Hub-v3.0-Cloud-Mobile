@@ -1,4 +1,5 @@
 import os
+import re
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -46,6 +47,46 @@ async def lifespan(app: FastAPI):
                     await conn.execute(text(f"ALTER TABLE telegram_sessions ADD COLUMN {col_def};"))
                 except Exception:
                     pass
+        # Migración específica para SQLite: eliminar restricción UNIQUE (user_id) heredada
+        try:
+            res_ddl = await conn.execute(
+                text("SELECT sql FROM sqlite_master WHERE type='table' AND name='telegram_sessions';")
+            )
+            ddl_row = res_ddl.first()
+            if ddl_row and ddl_row[0] and re.search(r"UNIQUE\s*\(\s*user_id\s*\)", ddl_row[0], re.IGNORECASE):
+                await conn.execute(text("""
+                    CREATE TABLE telegram_sessions_new (
+                        id INTEGER NOT NULL PRIMARY KEY,
+                        user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+                        phone VARCHAR(50),
+                        encrypted_session_string TEXT,
+                        status VARCHAR(50),
+                        phone_code_hash VARCHAR(255),
+                        account_name VARCHAR(100),
+                        telegram_id VARCHAR(100),
+                        username VARCHAR(100),
+                        first_name VARCHAR(100),
+                        is_active BOOLEAN DEFAULT 1,
+                        created_at DATETIME,
+                        updated_at DATETIME
+                    );
+                """))
+                await conn.execute(text("""
+                    INSERT INTO telegram_sessions_new (
+                        id, user_id, phone, encrypted_session_string, status, phone_code_hash,
+                        account_name, telegram_id, username, first_name, is_active, created_at, updated_at
+                    )
+                    SELECT
+                        id, user_id, phone, encrypted_session_string, status, phone_code_hash,
+                        account_name, telegram_id, username, first_name, COALESCE(is_active, 1), created_at, updated_at
+                    FROM telegram_sessions;
+                """))
+                await conn.execute(text("DROP TABLE telegram_sessions;"))
+                await conn.execute(text("ALTER TABLE telegram_sessions_new RENAME TO telegram_sessions;"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_telegram_sessions_id ON telegram_sessions (id);"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_telegram_sessions_user_id ON telegram_sessions (user_id);"))
+        except Exception as mig_err:
+            print(f"Aviso migración SQLite telegram_sessions: {mig_err}")
     yield
 
 app = FastAPI(
@@ -97,7 +138,10 @@ if frontend_dir:
 
     @app.get("/")
     async def serve_index():
-        return FileResponse(os.path.join(frontend_dir, "index.html"))
+        return FileResponse(
+            os.path.join(frontend_dir, "index.html"),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+        )
 
 # Endpoint para descargar el APK de la App Movil Android
 @app.get("/download-apk")

@@ -317,6 +317,18 @@ async function initApp() {
     }
 }
 
+let lastTelegramPhone = "";
+
+async function parseApiJson(res) {
+    const text = await res.text();
+    if (!text) return {};
+    try {
+        return JSON.parse(text);
+    } catch (_) {
+        return { detail: text.length > 180 ? text.slice(0, 180) : text };
+    }
+}
+
 function updateConnectionCards() {
     // Telegram Status & Multi-Account Switcher
     const tgBadge = document.getElementById("status-badge-telegram");
@@ -328,8 +340,11 @@ function updateConnectionCards() {
     fetch(`${API_BASE}/telegram/status`, {
         headers: { "Authorization": `Bearer ${token}` }
     })
-    .then(r => r.json())
+    .then(r => parseApiJson(r))
     .then(tgData => {
+        if (tgData && tgData.last_phone) {
+            lastTelegramPhone = tgData.last_phone;
+        }
         if (tgData && tgData.connected) {
             tgBadge.className = "mt-0.5 inline-block status-badge status-connected";
             tgBadge.innerText = "Conectado ✅";
@@ -538,7 +553,7 @@ function handleLiveProgress(data) {
 
 function switchTab(tabId) {
     sessionStorage.setItem("active_tab", tabId);
-    const tabs = ["downloader", "forum", "jobs", "osint", "dedup", "search"];
+    const tabs = ["downloader", "forum", "jobs", "osint", "dedup", "search", "share"];
     tabs.forEach(t => {
         const content = document.getElementById(`tab-content-${t}`);
         const nav = document.getElementById(`tab-nav-${t}`);
@@ -561,6 +576,8 @@ function switchTab(tabId) {
         if (inp) inp.focus();
     } else if (tabId === "osint") {
         loadMyChats();
+    } else if (tabId === "share") {
+        loadShareableGroups();
     }
 }
 
@@ -924,6 +941,57 @@ function switchOsintSubTab(subtab) {
     }
 }
 
+let shareableGroupsData = [];
+let myChatsCacheMap = {};
+
+function escapeHtml(str) {
+    return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+async function copyTextReliable(text) {
+    if (!text) return false;
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (_) {}
+
+    try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return ok;
+    } catch (_) {
+        return false;
+    }
+}
+
+function flashButtonFeedback(btnEl, labelHtml, ms = 2000) {
+    if (!btnEl) return;
+    if (!btnEl.dataset.origHtml) {
+        btnEl.dataset.origHtml = btnEl.innerHTML;
+    }
+    btnEl.innerHTML = labelHtml;
+    if (btnEl._flashTimer) clearTimeout(btnEl._flashTimer);
+    btnEl._flashTimer = setTimeout(() => {
+        if (btnEl.dataset.origHtml) {
+            btnEl.innerHTML = btnEl.dataset.origHtml;
+        }
+    }, ms);
+}
+
 async function loadMyChats() {
     const tbody = document.getElementById("tbody-my-chats");
     tbody.innerHTML = `<tr><td colspan="6" class="text-center text-cyan-400 py-4"><i class="fa-solid fa-circle-notch fa-spin"></i> Cargando tus grupos y canales...</td></tr>`;
@@ -932,10 +1000,10 @@ async function loadMyChats() {
         const res = await fetch(`${API_BASE}/osint/my-chats`, {
             headers: { "Authorization": `Bearer ${token}` }
         });
-        const chats = await res.json();
+        const chats = await parseApiJson(res);
 
         if (!res.ok) {
-            tbody.innerHTML = `<tr><td colspan="6" class="text-center text-red-400 py-4">${chats.detail || "Error obteniendo chats"}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="6" class="text-center text-red-400 py-4">${escapeHtml(chats.detail || "Error obteniendo chats")}</td></tr>`;
             return;
         }
 
@@ -944,25 +1012,35 @@ async function loadMyChats() {
             return;
         }
 
-        tbody.innerHTML = chats.map(c => `
+        chats.forEach(c => {
+            myChatsCacheMap[String(c.id)] = c;
+        });
+
+        tbody.innerHTML = chats.map(c => {
+            const safeId = escapeHtml(c.id);
+            const safeTitle = escapeHtml(c.title);
+            const displayLink = c.invite_link || (c.is_public ? c.link : "");
+            return `
             <tr>
                 <td class="font-bold text-white">
-                    <div>${c.title}</div>
-                    ${c.link ? `<a href="${c.link}" target="_blank" class="text-[11px] text-cyan-400/80 hover:text-cyan-300 hover:underline flex items-center gap-1 mt-0.5"><i class="fa-solid fa-arrow-up-right-from-square text-[9px]"></i> ${c.link}</a>` : ''}
+                    <div>${safeTitle}</div>
+                    ${displayLink ? `<a href="${escapeHtml(displayLink)}" target="_blank" class="text-[11px] text-cyan-400/80 hover:text-cyan-300 hover:underline flex items-center gap-1 mt-0.5"><i class="fa-solid fa-arrow-up-right-from-square text-[9px]"></i> ${escapeHtml(displayLink)}</a>` : '<span class="text-[11px] text-slate-500">Grupo/Chat privado</span>'}
                 </td>
-                <td class="font-mono text-cyan-400 font-bold">${c.id}</td>
-                <td><span class="px-2 py-0.5 rounded text-[11px] font-semibold ${c.is_forum ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-slate-800 text-slate-300'}">${c.type}</span></td>
-                <td class="font-mono text-xs text-slate-400">${c.username}</td>
-                <td class="font-mono text-xs text-slate-300">${c.members}</td>
+                <td class="font-mono text-cyan-400 font-bold">${safeId}</td>
+                <td><span class="px-2 py-0.5 rounded text-[11px] font-semibold ${c.is_forum ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-slate-800 text-slate-300'}">${escapeHtml(c.type)}</span></td>
+                <td class="font-mono text-xs text-slate-400">${escapeHtml(c.username)}</td>
+                <td class="font-mono text-xs text-slate-300">${escapeHtml(c.members)}</td>
                 <td class="text-right">
                     <div class="flex items-center justify-end gap-1.5">
-                        ${c.link ? `<button onclick="copyGroupLink('${c.link}', '${c.title.replace(/'/g, "\\'")}')" class="px-2 py-1 rounded bg-blue-600/30 hover:bg-blue-600/50 text-xs text-blue-300 font-bold flex items-center gap-1" title="Copiar enlace para compartir"><i class="fa-solid fa-share-nodes"></i> Link</button>` : ''}
-                        <button onclick="navigator.clipboard.writeText('${c.id}'); alert('ID ${c.id} copiado');" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300" title="Copiar ID"><i class="fa-solid fa-copy"></i></button>
-                        <button onclick="useTargetInDownloader('${c.id}', ${c.is_forum})" class="px-2 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/30 text-xs text-cyan-300 font-bold">Usar</button>
+                        ${c.is_group_or_channel ? `<button onclick="shareSingleGroup('${safeId}', 'copy', this)" class="px-2 py-1 rounded bg-blue-600/30 hover:bg-blue-600/50 text-xs text-blue-300 font-bold flex items-center gap-1" title="Copiar enlace real de invitación para compartir"><i class="fa-solid fa-share-nodes"></i> Link</button>` : ''}
+                        ${c.is_group_or_channel ? `<button onclick="shareSingleGroup('${safeId}', 'whatsapp', this)" class="px-2 py-1 rounded bg-emerald-600/25 hover:bg-emerald-600/40 text-xs text-emerald-300 font-bold flex items-center gap-1" title="Compartir directo por WhatsApp"><i class="fa-brands fa-whatsapp"></i></button>` : ''}
+                        <button onclick="copyTextReliable('${safeId}').then(() => flashButtonFeedback(this, '<i class=\\'fa-solid fa-check text-emerald-400\\'></i>'))" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300" title="Copiar ID"><i class="fa-solid fa-copy"></i></button>
+                        <button onclick="useTargetInDownloader('${safeId}', ${Boolean(c.is_forum)})" class="px-2 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/30 text-xs text-cyan-300 font-bold">Usar</button>
                     </div>
                 </td>
             </tr>
-        `).join("");
+            `;
+        }).join("");
 
     } catch (e) {
         tbody.innerHTML = `<tr><td colspan="6" class="text-center text-red-400 py-4">Error de conexión al cargar grupos.</td></tr>`;
@@ -974,10 +1052,12 @@ function copyGroupLink(link, title) {
         alert("Este grupo no tiene enlace público directo.");
         return;
     }
-    navigator.clipboard.writeText(link).then(() => {
-        alert(`¡Enlace copiado al portapapeles!\n\n${title}\n${link}`);
-    }).catch(() => {
-        prompt("Copia el enlace manualmente:", link);
+    copyTextReliable(link).then((ok) => {
+        if (ok) {
+            alert(`¡Enlace copiado al portapapeles!\n\n${title}\n${link}`);
+        } else {
+            prompt("Copia el enlace manualmente:", link);
+        }
     });
 }
 
@@ -1108,19 +1188,58 @@ async function loadDedupStats() {
 // -------------------------------------------------------------
 // MODAL LOGIN TELEGRAM
 // -------------------------------------------------------------
+function resetTelegramModalButtons() {
+    const sendBtn = document.getElementById("btn-tg-send-code");
+    if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Enviar Código de Verificación';
+    }
+    const verifyBtn = document.getElementById("btn-tg-verify-code");
+    if (verifyBtn) {
+        verifyBtn.disabled = false;
+        verifyBtn.innerHTML = '<i class="fa-solid fa-check"></i> Confirmar e Iniciar Sesión';
+    }
+}
+
 function openTelegramModal(isAddingNew = false) {
     document.getElementById("modal-telegram").classList.remove("hidden");
     document.getElementById("tg-step-phone").classList.remove("hidden");
     document.getElementById("tg-step-code").classList.add("hidden");
     document.getElementById("tg-modal-status").classList.add("hidden");
-    if (isAddingNew) {
-        document.getElementById("tg-phone-input").value = "";
-        document.getElementById("tg-code-input").value = "";
-        const faBox = document.getElementById("tg-2fa-box");
-        if (faBox) faBox.classList.add("hidden");
-        const faIn = document.getElementById("tg-2fa-input");
-        if (faIn) faIn.value = "";
+
+    const faBox = document.getElementById("tg-2fa-box");
+    if (faBox) faBox.classList.add("hidden");
+    const codeIn = document.getElementById("tg-code-input");
+    if (codeIn) codeIn.value = "";
+    const faIn = document.getElementById("tg-2fa-input");
+    if (faIn) faIn.value = "";
+
+    const phoneIn = document.getElementById("tg-phone-input");
+    if (phoneIn) {
+        if (isAddingNew) {
+            phoneIn.value = "";
+        } else if (!phoneIn.value && lastTelegramPhone) {
+            phoneIn.value = lastTelegramPhone;
+        }
+        setTimeout(() => phoneIn.focus(), 50);
     }
+    resetTelegramModalButtons();
+}
+
+function backToTelegramPhoneStep() {
+    document.getElementById("tg-step-code").classList.add("hidden");
+    document.getElementById("tg-step-phone").classList.remove("hidden");
+    const faBox = document.getElementById("tg-2fa-box");
+    if (faBox) faBox.classList.add("hidden");
+    const codeIn = document.getElementById("tg-code-input");
+    if (codeIn) codeIn.value = "";
+    const faIn = document.getElementById("tg-2fa-input");
+    if (faIn) faIn.value = "";
+    const statusBox = document.getElementById("tg-modal-status");
+    if (statusBox) statusBox.classList.add("hidden");
+    resetTelegramModalButtons();
+    const phoneIn = document.getElementById("tg-phone-input");
+    if (phoneIn) setTimeout(() => phoneIn.focus(), 50);
 }
 
 function closeTelegramModal() {
@@ -1139,7 +1258,7 @@ async function switchTelegramAccount(accountId) {
                 "Authorization": `Bearer ${token}`
             }
         });
-        const data = await res.json();
+        const data = await parseApiJson(res);
         if (!res.ok) throw new Error(data.detail || "Error al cambiar de cuenta");
         
         // Recargar automáticamente la aplicación (como F5) para inicializar la nueva cuenta
@@ -1152,12 +1271,19 @@ async function switchTelegramAccount(accountId) {
 }
 
 async function submitTelegramPhone() {
-    const phone = document.getElementById("tg-phone-input").value.trim();
+    const phoneInput = document.getElementById("tg-phone-input");
+    const phone = phoneInput ? phoneInput.value.trim() : "";
     if (!phone) return alert("Ingresa tu número de teléfono.");
 
+    const sendBtn = document.getElementById("btn-tg-send-code");
     const statusBox = document.getElementById("tg-modal-status");
     statusBox.innerText = "Enviando código...";
     statusBox.className = "text-xs mt-3 text-center text-cyan-400 block";
+
+    if (sendBtn) {
+        sendBtn.disabled = true;
+        sendBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Enviando...';
+    }
 
     try {
         const res = await fetch(`${API_BASE}/telegram/send-code`, {
@@ -1168,16 +1294,27 @@ async function submitTelegramPhone() {
             },
             body: JSON.stringify({ phone })
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Error enviando código");
+        const data = await parseApiJson(res);
+        if (!res.ok) throw new Error(data.detail || "Error enviando código de verificación");
 
+        if (data.phone && phoneInput) {
+            phoneInput.value = data.phone;
+        }
         document.getElementById("tg-step-phone").classList.add("hidden");
         document.getElementById("tg-step-code").classList.remove("hidden");
-        statusBox.innerText = data.message;
+        statusBox.innerText = data.message || "Código enviado. Ingrésalo arriba.";
         statusBox.className = "text-xs mt-3 text-center text-emerald-400 block";
+
+        const codeIn = document.getElementById("tg-code-input");
+        if (codeIn) setTimeout(() => codeIn.focus(), 50);
     } catch (err) {
-        statusBox.innerText = err.message;
+        statusBox.innerText = err.message || "Error enviando código";
         statusBox.className = "text-xs mt-3 text-center text-red-400 block";
+    } finally {
+        if (sendBtn) {
+            sendBtn.disabled = false;
+            sendBtn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Enviar Código de Verificación';
+        }
     }
 }
 
@@ -1185,7 +1322,26 @@ async function submitTelegramCode() {
     const phone = document.getElementById("tg-phone-input").value.trim();
     const code = document.getElementById("tg-code-input").value.trim();
     const password = document.getElementById("tg-2fa-input").value;
+    const faBox = document.getElementById("tg-2fa-box");
+    const is2faVisible = faBox && !faBox.classList.contains("hidden");
     const statusBox = document.getElementById("tg-modal-status");
+    const verifyBtn = document.getElementById("btn-tg-verify-code");
+
+    if (!code) {
+        statusBox.innerText = "Ingresa el código de verificación que recibiste en Telegram.";
+        statusBox.className = "text-xs mt-3 text-center text-amber-400 block";
+        return;
+    }
+    if (is2faVisible && !password) {
+        statusBox.innerText = "Ingresa tu contraseña de verificación en dos pasos (2FA).";
+        statusBox.className = "text-xs mt-3 text-center text-amber-400 block";
+        return;
+    }
+
+    if (verifyBtn) {
+        verifyBtn.disabled = true;
+        verifyBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Verificando...';
+    }
 
     try {
         const res = await fetch(`${API_BASE}/telegram/verify-code`, {
@@ -1196,35 +1352,60 @@ async function submitTelegramCode() {
             },
             body: JSON.stringify({ phone, code, password: password || null })
         });
-        const data = await res.json();
-        if (!res.ok) {
-            if (data.detail && data.detail.includes("2FA")) {
-                document.getElementById("tg-2fa-box").classList.remove("hidden");
-                throw new Error("Ingresa tu contraseña de verificación en dos pasos (2FA).");
-            }
-            throw new Error(data.detail || "Error verificando código");
+        const data = await parseApiJson(res);
+
+        if (data.status === "PENDING_PASSWORD" || (!res.ok && data.detail && data.detail.includes("2FA"))) {
+            if (faBox) faBox.classList.remove("hidden");
+            statusBox.innerText = data.message || "Tu cuenta tiene verificación en dos pasos (2FA). Ingresa tu contraseña y confirma.";
+            statusBox.className = "text-xs mt-3 text-center text-amber-400 block";
+            const faIn = document.getElementById("tg-2fa-input");
+            if (faIn) setTimeout(() => faIn.focus(), 50);
+            return;
         }
 
-        statusBox.innerText = data.message;
+        if (!res.ok) {
+            throw new Error(data.detail || "Error verificando el código");
+        }
+
+        statusBox.innerText = data.message || "¡Cuenta de Telegram vinculada con éxito!";
         statusBox.className = "text-xs mt-3 text-center text-emerald-400 block";
-        setTimeout(() => {
+        setTimeout(async () => {
             closeTelegramModal();
-            initApp();
-        }, 1500);
+            await initApp();
+        }, 800);
 
     } catch (err) {
-        statusBox.innerText = err.message;
+        statusBox.innerText = err.message || "Error verificando el código";
         statusBox.className = "text-xs mt-3 text-center text-red-400 block";
+    } finally {
+        if (verifyBtn) {
+            verifyBtn.disabled = false;
+            verifyBtn.innerHTML = '<i class="fa-solid fa-check"></i> Confirmar e Iniciar Sesión';
+        }
     }
 }
 
 async function disconnectTelegram() {
-    if (!confirm("¿Deseas desconectar la cuenta activa de Telegram? Las demás cuentas permanecerán guardadas.")) return;
-    await fetch(`${API_BASE}/telegram/disconnect`, {
-        method: "DELETE",
-        headers: { "Authorization": `Bearer ${token}` }
-    });
-    initApp();
+    const selector = document.getElementById("tg-account-selector");
+    const hasMultiple = selector && !selector.classList.contains("hidden") && selector.options.length > 1;
+    const msg = hasMultiple
+        ? "¿Deseas desconectar la cuenta activa de Telegram? Las demás cuentas permanecerán guardadas."
+        : "¿Deseas desconectar tu cuenta de Telegram? Podrás volver a vincularla cuando quieras.";
+    if (!confirm(msg)) return;
+
+    try {
+        const res = await fetch(`${API_BASE}/telegram/disconnect`, {
+            method: "DELETE",
+            headers: { "Authorization": `Bearer ${token}` }
+        });
+        if (!res.ok) {
+            const data = await parseApiJson(res);
+            throw new Error(data.detail || "Error al desconectar Telegram");
+        }
+        await initApp();
+    } catch (e) {
+        alert(e.message || "Error al desconectar Telegram");
+    }
 }
 
 async function connectGoogleDrive() {
@@ -1470,6 +1651,420 @@ async function cleanDiskAndCache() {
         if (btnNav) {
             btnNav.disabled = false;
             btnNav.innerHTML = '<i class="fa-solid fa-broom text-xs"></i> <span class="hidden md:inline">Limpiar Espacio</span>';
+        }
+    }
+}
+
+// -------------------------------------------------------------
+// PESTAÑA 7: COMPARTIR GRUPOS Y CANALES EN 1 CLIC
+// -------------------------------------------------------------
+async function loadShareableGroups(force = false) {
+    if (!force && shareableGroupsData.length > 0) {
+        renderShareableGroupsTable();
+        return;
+    }
+
+    const tbody = document.getElementById("tbody-share-groups");
+    const refreshBtn = document.getElementById("btn-refresh-share-groups");
+    if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="5" class="text-center text-cyan-400 py-6"><i class="fa-solid fa-circle-notch fa-spin mr-1.5"></i> Cargando tus grupos y canales de Telegram...</td></tr>`;
+    }
+    if (refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Cargando...';
+    }
+
+    try {
+        const res = await fetch(`${API_BASE}/osint/my-chats?only_groups=true`, {
+            headers: { "Authorization": `Bearer ${token}` }
+        });
+        const chats = await parseApiJson(res);
+        if (!res.ok) {
+            if (tbody) {
+                tbody.innerHTML = `<tr><td colspan="5" class="text-center text-red-400 py-6">${escapeHtml(chats.detail || "Conecta tu cuenta de Telegram para listar tus grupos.")}</td></tr>`;
+            }
+            return;
+        }
+
+        shareableGroupsData = Array.isArray(chats) ? chats : [];
+        shareableGroupsData.forEach(c => {
+            myChatsCacheMap[String(c.id)] = c;
+        });
+        renderShareableGroupsTable();
+    } catch (e) {
+        if (tbody) {
+            tbody.innerHTML = `<tr><td colspan="5" class="text-center text-red-400 py-6">Error de conexión al cargar tus grupos.</td></tr>`;
+        }
+    } finally {
+        if (refreshBtn) {
+            refreshBtn.disabled = false;
+            refreshBtn.innerHTML = '<i class="fa-solid fa-rotate"></i> Actualizar Mis Grupos';
+        }
+    }
+}
+
+function getFilteredShareableGroups() {
+    const queryEl = document.getElementById("input-share-groups-filter");
+    const typeEl = document.getElementById("select-share-groups-type");
+    const q = queryEl ? queryEl.value.trim().toLowerCase() : "";
+    const filterType = typeEl ? typeEl.value : "ALL";
+
+    return shareableGroupsData.filter(g => {
+        if (q) {
+            const hay = `${g.title || ""} ${g.username || ""} ${g.id || ""}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+        }
+        if (filterType === "INSTANT") {
+            return Boolean(g.is_public || g.invite_link || g.can_export_invite);
+        }
+        if (filterType === "PUBLIC") {
+            return Boolean(g.is_public);
+        }
+        if (filterType === "FORUM") {
+            return Boolean(g.is_forum);
+        }
+        if (filterType === "CHANNEL") {
+            return (g.type || "").includes("Canal");
+        }
+        return true;
+    });
+}
+
+function renderShareableGroupsTable() {
+    const tbody = document.getElementById("tbody-share-groups");
+    if (!tbody) return;
+
+    const checkedIds = new Set(
+        Array.from(document.querySelectorAll(".share-group-checkbox:checked")).map(cb => cb.value)
+    );
+    const items = getFilteredShareableGroups();
+
+    if (!items.length) {
+        tbody.innerHTML = `<tr><td colspan="5" class="text-center text-slate-500 py-8">No hay grupos o canales que coincidan con el filtro.</td></tr>`;
+        updateShareSelectedCount();
+        return;
+    }
+
+    tbody.innerHTML = items.map(g => {
+        const sid = escapeHtml(g.id);
+        const title = escapeHtml(g.title);
+        const typeLabel = escapeHtml(g.type);
+        const knownLink = g.invite_link || (g.is_public ? g.link : "");
+        const accessBadge = g.is_public
+            ? '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">Público</span>'
+            : (knownLink
+                ? '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">Link Invitación</span>'
+                : (g.can_export_invite
+                    ? '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30">Admin (1 Clic)</span>'
+                    : '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700">Privado</span>'));
+
+        const linkLine = knownLink
+            ? `<a href="${escapeHtml(knownLink)}" target="_blank" class="text-[11px] text-cyan-400/90 hover:text-cyan-300 hover:underline flex items-center gap-1 mt-0.5 truncate max-w-xs"><i class="fa-solid fa-link text-[9px]"></i> ${escapeHtml(knownLink)}</a>`
+            : `<span class="text-[11px] text-slate-500 mt-0.5 block">Haz clic en Copiar / WhatsApp / Telegram para obtener link de invitación</span>`;
+
+        const isChecked = checkedIds.has(String(g.id)) ? "checked" : "";
+        const canShareAttr = (g.is_public || knownLink || g.can_export_invite) ? "1" : "0";
+
+        return `
+            <tr class="hover:bg-slate-900/50 transition">
+                <td class="text-center">
+                    <input type="checkbox" value="${sid}" data-shareable="${canShareAttr}" onchange="updateShareSelectedCount()" class="share-group-checkbox w-4 h-4 rounded border-slate-700 bg-slate-900 text-cyan-500" ${isChecked}>
+                </td>
+                <td>
+                    <div class="font-bold text-white">${title}</div>
+                    ${linkLine}
+                </td>
+                <td>
+                    <div class="flex flex-col gap-1 items-start">
+                        <span class="px-2 py-0.5 rounded text-[11px] font-semibold ${g.is_forum ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-slate-800 text-slate-300'}">${typeLabel}</span>
+                        ${accessBadge}
+                    </div>
+                </td>
+                <td class="text-center font-mono text-xs text-slate-300">${escapeHtml(g.members)}</td>
+                <td class="text-right">
+                    <div class="flex items-center justify-end gap-1.5 flex-wrap">
+                        <button onclick="shareSingleGroup('${sid}', 'copy', this)" class="px-2.5 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/30 text-xs font-bold inline-flex items-center gap-1 transition" title="Copiar enlace para compartir">
+                            <i class="fa-regular fa-copy"></i> Copiar Link
+                        </button>
+                        <button onclick="shareSingleGroup('${sid}', 'whatsapp', this)" class="px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-xs font-bold inline-flex items-center gap-1 transition" title="Enviar directo por WhatsApp">
+                            <i class="fa-brands fa-whatsapp"></i> WhatsApp
+                        </button>
+                        <button onclick="shareSingleGroup('${sid}', 'telegram', this)" class="px-2.5 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 text-xs font-bold inline-flex items-center gap-1 transition" title="Enviar directo por Telegram">
+                            <i class="fa-brands fa-telegram"></i> Telegram
+                        </button>
+                    </div>
+                </td>
+            </tr>
+        `;
+    }).join("");
+
+    updateShareSelectedCount();
+}
+
+function toggleSelectShareGroups(mode) {
+    const checkboxes = document.querySelectorAll(".share-group-checkbox");
+    checkboxes.forEach(cb => {
+        if (mode === "all") {
+            cb.checked = true;
+        } else if (mode === "shareable") {
+            cb.checked = (cb.dataset.shareable === "1");
+        } else {
+            cb.checked = false;
+        }
+    });
+    const master = document.getElementById("check-all-share-groups");
+    if (master) master.checked = (mode === "all");
+    updateShareSelectedCount();
+}
+
+function updateShareSelectedCount() {
+    const count = document.querySelectorAll(".share-group-checkbox:checked").length;
+    const label = document.getElementById("share-selected-count");
+    if (label) {
+        label.innerText = `${count} seleccionado${count === 1 ? "" : "s"}`;
+    }
+}
+
+async function resolveInviteLinksForIds(chatIds) {
+    const uniqueIds = Array.from(new Set(chatIds.map(id => String(id))));
+    const resultsById = {};
+    const missingIds = [];
+
+    uniqueIds.forEach(id => {
+        const cached = myChatsCacheMap[id];
+        if (cached && (cached.invite_link || (cached.is_public && cached.link))) {
+            resultsById[id] = {
+                chat_id: id,
+                title: cached.title || id,
+                shareable: true,
+                invite_link: cached.invite_link || cached.link,
+                error: null
+            };
+        } else {
+            missingIds.push(id);
+        }
+    });
+
+    if (missingIds.length > 0) {
+        const res = await fetch(`${API_BASE}/osint/share-links`, {
+            method: "POST",
+            headers: {
+                "Authorization": `Bearer ${token}`,
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ chat_ids: missingIds.slice(0, 50) })
+        });
+        const data = await parseApiJson(res);
+        if (!res.ok) {
+            throw new Error(data.detail || "Error obteniendo los enlaces de invitación.");
+        }
+
+        const resolvedList = data.results || [];
+        let updatedAny = false;
+        resolvedList.forEach(item => {
+            const key = String(item.chat_id);
+            resultsById[key] = item;
+            if (item.shareable && item.invite_link) {
+                if (myChatsCacheMap[key]) {
+                    myChatsCacheMap[key].invite_link = item.invite_link;
+                    myChatsCacheMap[key].link = item.invite_link;
+                }
+                const targetObj = shareableGroupsData.find(g => String(g.id) === key);
+                if (targetObj) {
+                    targetObj.invite_link = item.invite_link;
+                    targetObj.link = item.invite_link;
+                }
+                updatedAny = true;
+            }
+        });
+
+        if (updatedAny && shareableGroupsData.length > 0) {
+            renderShareableGroupsTable();
+        }
+    }
+
+    return uniqueIds.map(id => resultsById[id]).filter(Boolean);
+}
+
+function formatGroupsShareText(items) {
+    if (!items || items.length === 0) return "";
+    if (items.length === 1) {
+        return `📌 ${items[0].title}\n👉 ${items[0].invite_link}`;
+    }
+    const lines = items.map((it, idx) => `${idx + 1}. 📌 ${it.title}\n👉 ${it.invite_link}`);
+    return `📲 Grupos y Canales de Telegram:\n\n${lines.join("\n\n")}`;
+}
+
+function showSharePreview(statusText, contentText, isWarning = false) {
+    const box = document.getElementById("share-preview-box");
+    const statusEl = document.getElementById("share-preview-status");
+    const ta = document.getElementById("share-preview-textarea");
+    if (!box || !statusEl || !ta) return;
+
+    box.classList.remove("hidden");
+    statusEl.className = isWarning ? "text-xs font-bold text-amber-400" : "text-xs font-bold text-emerald-400";
+    statusEl.innerText = statusText;
+    ta.value = contentText || "";
+}
+
+async function copySharePreviewText(btnEl) {
+    const ta = document.getElementById("share-preview-textarea");
+    if (!ta || !ta.value) return;
+    const ok = await copyTextReliable(ta.value);
+    if (ok) {
+        flashButtonFeedback(btnEl, '<i class="fa-solid fa-check"></i> ¡Copiado!');
+    }
+}
+
+async function shareSingleGroup(chatId, mode, btnEl) {
+    const idStr = String(chatId);
+    const cached = myChatsCacheMap[idStr];
+    const hasCachedLink = Boolean(cached && (cached.invite_link || (cached.is_public && cached.link)));
+
+    let popupWin = null;
+    if ((mode === "whatsapp" || mode === "telegram") && !hasCachedLink) {
+        popupWin = window.open("about:blank", "_blank");
+    }
+
+    if (btnEl) {
+        if (!btnEl.dataset.origHtml) btnEl.dataset.origHtml = btnEl.innerHTML;
+        btnEl.disabled = true;
+        btnEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+    }
+
+    try {
+        const items = await resolveInviteLinksForIds([idStr]);
+        const item = items[0];
+        if (!item || !item.shareable || !item.invite_link) {
+            if (popupWin && !popupWin.closed) popupWin.close();
+            const errMsg = (item && item.error) || "Este grupo es privado y solo sus administradores pueden generar un enlace de invitación.";
+            showSharePreview(`⚠️ ${item ? item.title : idStr}: ${errMsg}`, "", true);
+            alert(errMsg);
+            return;
+        }
+
+        const singleShareMsg = formatGroupsShareText([item]);
+        if (mode === "copy") {
+            const copied = await copyTextReliable(item.invite_link);
+            showSharePreview(
+                copied ? `✅ Enlace de "${item.title}" copiado al portapapeles.` : `🔗 Enlace listo para copiar:`,
+                singleShareMsg,
+                !copied
+            );
+            flashButtonFeedback(btnEl, '<i class="fa-solid fa-check"></i> ¡Copiado!');
+        } else if (mode === "whatsapp") {
+            const waUrl = `https://wa.me/?text=${encodeURIComponent(singleShareMsg)}`;
+            if (popupWin) popupWin.location.href = waUrl;
+            else window.open(waUrl, "_blank");
+            showSharePreview(`💬 Abriendo WhatsApp para compartir "${item.title}"...`, singleShareMsg);
+        } else if (mode === "telegram") {
+            const tgUrl = `https://t.me/share/url?url=${encodeURIComponent(item.invite_link)}&text=${encodeURIComponent("📌 " + item.title)}`;
+            if (popupWin) popupWin.location.href = tgUrl;
+            else window.open(tgUrl, "_blank");
+            showSharePreview(`✈️ Abriendo Telegram para compartir "${item.title}"...`, singleShareMsg);
+        }
+    } catch (e) {
+        if (popupWin && !popupWin.closed) popupWin.close();
+        alert(e.message || "Error al obtener el enlace para compartir.");
+    } finally {
+        if (btnEl) {
+            btnEl.disabled = false;
+            if (!btnEl._flashTimer && btnEl.dataset.origHtml) {
+                btnEl.innerHTML = btnEl.dataset.origHtml;
+            }
+        }
+    }
+}
+
+async function shareSelectedGroups(mode, btnEl) {
+    const checkboxes = Array.from(document.querySelectorAll(".share-group-checkbox:checked"));
+    if (checkboxes.length === 0) {
+        alert("Selecciona al menos un grupo o canal para compartir.");
+        return;
+    }
+
+    const selectedIds = checkboxes.slice(0, 50).map(cb => cb.value);
+    const anyMissing = selectedIds.some(id => {
+        const c = myChatsCacheMap[id];
+        return !(c && (c.invite_link || (c.is_public && c.link)));
+    });
+
+    let popupWin = null;
+    if ((mode === "whatsapp" || mode === "telegram") && anyMissing) {
+        popupWin = window.open("about:blank", "_blank");
+    }
+
+    if (btnEl) {
+        if (!btnEl.dataset.origHtml) btnEl.dataset.origHtml = btnEl.innerHTML;
+        btnEl.disabled = true;
+        btnEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Preparando...';
+    }
+
+    try {
+        const resolved = await resolveInviteLinksForIds(selectedIds);
+        const shareableItems = resolved.filter(r => r.shareable && r.invite_link);
+        const lockedItems = resolved.filter(r => !r.shareable || !r.invite_link);
+
+        if (shareableItems.length === 0) {
+            if (popupWin && !popupWin.closed) popupWin.close();
+            const msg = "Ninguno de los grupos seleccionados tiene enlace público o de invitación disponible (grupos privados donde no eres admin).";
+            showSharePreview(`⚠️ ${msg}`, "", true);
+            alert(msg);
+            return;
+        }
+
+        const formattedText = formatGroupsShareText(shareableItems);
+        const omittedNote = lockedItems.length > 0
+            ? ` (${lockedItems.length} privado(s) omitido(s) por falta de permisos de admin)`
+            : "";
+
+        if (mode === "copy") {
+            const copied = await copyTextReliable(formattedText);
+            showSharePreview(
+                (copied ? `✅ ${shareableItems.length} grupo(s) copiado(s) en 1 clic` : `🔗 ${shareableItems.length} enlace(s) listo(s) para copiar`) + omittedNote,
+                formattedText,
+                !copied
+            );
+            flashButtonFeedback(btnEl, '<i class="fa-solid fa-check"></i> ¡Lista Copiada!');
+        } else if (mode === "whatsapp") {
+            const waUrl = `https://wa.me/?text=${encodeURIComponent(formattedText)}`;
+            if (popupWin) popupWin.location.href = waUrl;
+            else window.open(waUrl, "_blank");
+            showSharePreview(`💬 Abriendo WhatsApp con ${shareableItems.length} grupo(s)${omittedNote}`, formattedText);
+        } else if (mode === "telegram") {
+            const tgUrl = shareableItems.length === 1
+                ? `https://t.me/share/url?url=${encodeURIComponent(shareableItems[0].invite_link)}&text=${encodeURIComponent("📌 " + shareableItems[0].title)}`
+                : `https://t.me/share/url?url=${encodeURIComponent(shareableItems[0].invite_link)}&text=${encodeURIComponent(formattedText)}`;
+            if (popupWin) popupWin.location.href = tgUrl;
+            else window.open(tgUrl, "_blank");
+            showSharePreview(`✈️ Abriendo Telegram con ${shareableItems.length} grupo(s)${omittedNote}`, formattedText);
+        } else if (mode === "native") {
+            if (navigator.share) {
+                try {
+                    await navigator.share({
+                        title: "Grupos de Telegram",
+                        text: formattedText
+                    });
+                    showSharePreview(`📱 Compartido (${shareableItems.length} grupo(s))${omittedNote}`, formattedText);
+                    return;
+                } catch (_) {}
+            }
+            const copied = await copyTextReliable(formattedText);
+            showSharePreview(
+                (copied ? `✅ Copiado al portapapeles (${shareableItems.length} grupo(s))` : `🔗 Texto listo para compartir`) + omittedNote,
+                formattedText,
+                !copied
+            );
+        }
+    } catch (e) {
+        if (popupWin && !popupWin.closed) popupWin.close();
+        alert(e.message || "Error preparando los enlaces para compartir.");
+    } finally {
+        if (btnEl) {
+            btnEl.disabled = false;
+            if (!btnEl._flashTimer && btnEl.dataset.origHtml) {
+                btnEl.innerHTML = btnEl.dataset.origHtml;
+            }
         }
     }
 }

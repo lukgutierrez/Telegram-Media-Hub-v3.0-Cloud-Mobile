@@ -16,9 +16,30 @@ print("  TELEGRAM MEDIA HUB v3.0 - ACCESO CELULAR Y WEB")
 print("  Creador: @lukgtz (Luciano Gutierrez)")
 print("=" * 70)
 
+
+def kill_port_8000():
+    """Termina procesos huérfanos escuchando en el puerto 8000 (ej. python -m uvicorn)."""
+    try:
+        out = subprocess.check_output(["netstat", "-ano"], text=True, stderr=subprocess.DEVNULL)
+        my_pid = str(os.getpid())
+        pids = set()
+        for line in out.splitlines():
+            if ":8000" in line and "LISTENING" in line.upper():
+                parts = line.split()
+                if parts:
+                    pid = parts[-1]
+                    if pid.isdigit() and pid not in {"0", my_pid}:
+                        pids.add(pid)
+        for pid in pids:
+            subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True)
+    except Exception:
+        pass
+
+
 # Limpiar procesos viejos
 subprocess.run(["taskkill", "/F", "/IM", "cloudflared.exe"], capture_output=True)
 subprocess.run(["taskkill", "/F", "/IM", "uvicorn.exe"], capture_output=True)
+kill_port_8000()
 time.sleep(1)
 
 if os.path.exists(TUNNEL_LOG):
@@ -98,5 +119,6 @@ tunnel_proc.terminate()
 api_proc.terminate()
 subprocess.run(["taskkill", "/F", "/IM", "cloudflared.exe"], capture_output=True)
 subprocess.run(["taskkill", "/F", "/IM", "uvicorn.exe"], capture_output=True)
+kill_port_8000()
 print("Listo.")
 time.sleep(1)
